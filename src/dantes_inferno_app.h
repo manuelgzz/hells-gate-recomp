@@ -10,6 +10,7 @@
 #include "renderer/renderer_config.h"
 #include "renderer/ui_overlay.h"
 #include "crash_log.h"
+#include "menu_hooks.h"
 #include "session_info.h"
 #include "timer_resolution.h"
 #include "user_paths.h"
@@ -26,11 +27,13 @@
 #include <rex/rex_app.h>
 #include <rex/system.h>
 #include <rex/system/function_dispatcher.h>
+#include <rex/system/interfaces/graphics.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xthread.h>
 #include <rex/system/xam/content_manager.h>
 #include <rex/ui/imgui_dialog.h>
 #include <rex/ui/keybinds.h>
+#include <toml++/toml.hpp>
 
 #include <array>
 #include <atomic>
@@ -49,6 +52,11 @@ REXCVAR_DEFINE_DOUBLE(time_scalar, 1.0, "Gameplay",
 
 REXCVAR_DEFINE_BOOL(show_fps_overlay, false, "UI",
                     "Show FPS and frametime overlay (top-left corner)");
+
+REXCVAR_DEFINE_BOOL(dev_keys, false, "Diagnostics",
+                    "Bind the developer keys: F2 fast-forward, F5 record, F6/F8 traces, "
+                    "F9 state verifier, F10 host rendering, F11 debug view, Insert RenderDoc, "
+                    "Home instant replay");
 
 REXCVAR_DEFINE_BOOL(achievement_preview, false, "UI",
                     "Show the first achievement's notification once (tests the toast and sound)");
@@ -86,6 +94,22 @@ class DantesInfernoApp : public rex::ReXApp {
     user_paths::Configure(paths);
     if (!paths.game_data_root.empty()) return;
 
+    std::error_code config_ec;
+    if (std::filesystem::is_regular_file(paths.config_path, config_ec)) {
+      std::ifstream file(paths.config_path, std::ios::binary);
+      try {
+        auto config = toml::parse(file);
+        if (auto root = config["game_data_root"].value<std::string>(); root && !root->empty()) {
+          std::filesystem::path dir(std::u8string(root->begin(), root->end()));
+          if (std::filesystem::is_directory(dir, config_ec)) {
+            paths.game_data_root = dir;
+            return;
+          }
+        }
+      } catch (const toml::parse_error&) {
+      }
+    }
+
     const std::filesystem::path candidates[] = {
         rex::filesystem::GetExecutableFolder() / "game",
         std::filesystem::current_path() / "game",
@@ -116,7 +140,19 @@ class DantesInfernoApp : public rex::ReXApp {
     return toast;
   }
 
+  bool SetupPresentation() override {
+    if (rex::ReXApp::SetupPresentation()) return true;
+    if (runtime_config_ && runtime_config_->graphics && !runtime_config_->graphics->presenter()) {
+      ShowFatalError(
+          "No usable graphics device was found.\n\nDante's Inferno needs a graphics card with "
+          "Direct3D 12 (feature level 11_0) or Vulkan 1.1. Update the graphics driver. If there "
+          "is no newer driver, this graphics card is not supported.");
+    }
+    return false;
+  }
+
   void OnPreSetup(rex::RuntimeConfig& config) override {
+    runtime_config_ = &config;
     crash_log::Install();
     config.gpu_plugin = "xenos";
 
@@ -231,7 +267,11 @@ class DantesInfernoApp : public rex::ReXApp {
     user_paths::Report(user_data_root());
     renderer::ConfigureSyncOnlyGpu();
     if (rex::cvar::Query<std::string>("renderer") == "dante") {
-      renderer::Start(window(), cache_root());
+      std::string error;
+      if (!renderer::Start(window(), cache_root(), error)) {
+        ShowFatalError(error);
+        std::_Exit(1);
+      }
       // The SDK presenter is detached: ImGui records on the UI thread and the
       // renderer draws the overlay over each presented frame.
       if (imgui_drawer()) {
@@ -298,6 +338,10 @@ class DantesInfernoApp : public rex::ReXApp {
         k.rstick_left = bind("keybind_rstick_left");
         k.rstick_right = bind("keybind_rstick_right");
         k.rstick_press = bind("keybind_rstick_press");
+        k.dpad_up = bind("keybind_dpad_up");
+        k.dpad_down = bind("keybind_dpad_down");
+        k.dpad_left = bind("keybind_dpad_left");
+        k.dpad_right = bind("keybind_dpad_right");
         k.mouse_look = rex::cvar::Query<bool>("mnk_mouse");
         return k;
       });
@@ -318,6 +362,11 @@ class DantesInfernoApp : public rex::ReXApp {
 
     rex::ui::RegisterBind("bind_exit_game", "Alt+F4", "Exit game to desktop",
                           [this] { app_context().RequestDeferredQuit(); });
+    menu_hooks::SetQuitToDesktopHandler([this] {
+      app_context().CallInUIThread([this] {
+        if (window()) window()->RequestClose();
+      });
+    });
 
     saved_vsync_ = rex::cvar::Query<bool>("vsync");
 
@@ -331,78 +380,80 @@ class DantesInfernoApp : public rex::ReXApp {
       }
     });
 
-    rex::ui::RegisterBind("bind_pass_trace", "F6", "Trace GPU passes for 5 seconds", [] {
-      bool ok = rex::cvar::SetFlagByName("gpu_pass_trace_frames", "300");
-      REXLOG_INFO("PASS-TRACE trigger: set={} value={}", ok,
-                  rex::cvar::Query<int32_t>("gpu_pass_trace_frames"));
-    });
-
-    rex::ui::RegisterBind("bind_d3d_trace", "F8", "Trace D3D API calls for 3 frames", [] {
-      bool ok = rex::cvar::SetFlagByName("d3d_trace_frames", "3");
-      REXLOG_INFO("D3D-TRACE trigger: set={}", ok);
-    });
-
-    rex::ui::RegisterBind(
-        "bind_host_rendering", "F10", "Toggle Xenos host rendering (sync keeps running)", [] {
-          bool enable = !rex::cvar::Query<bool>("gpu_host_rendering");
-          bool ok = rex::cvar::SetFlagByName("gpu_host_rendering", enable ? "true" : "false");
-          REXLOG_INFO("gpu_host_rendering={} (set={})", enable, ok);
-        });
-
-    rex::ui::RegisterBind("bind_dante_debug_view", "F11",
-                          "renderer=dante: cycle the presented render target", [] {
-                            int32_t view = (rex::cvar::Query<int32_t>("dante_debug_view") + 1) % 9;
-                            rex::cvar::SetFlagByName("dante_debug_view", std::to_string(view));
-                            REXLOG_INFO("dante_debug_view={}", view);
-                          });
-
-    rex::ui::RegisterBind("bind_rdoc_capture", "Insert",
-                          "Under RenderDoc: capture the next guest frames",
-                          [] { rex::cvar::SetFlagByName("rdoc_capture_frame", "true"); });
-
     rex::ui::RegisterBind("bind_dante_smaa", "End", "renderer=dante: toggle SMAA", [] {
       bool enabled = !rex::cvar::Query<bool>("dante_smaa");
       rex::cvar::SetFlagByName("dante_smaa", enabled ? "true" : "false");
       REXLOG_INFO("SMAA {}", enabled ? "on" : "off");
     });
 
-    rex::ui::RegisterBind("bind_dante_replay", "Home",
-                          "renderer=dante: save the instant replay (last 3 seconds)",
-                          [] { rex::cvar::SetFlagByName("dante_replay_dump", "true"); });
+    if (REXCVAR_GET(dev_keys)) {
+      rex::ui::RegisterBind("bind_pass_trace", "F6", "Trace GPU passes for 5 seconds", [] {
+        bool ok = rex::cvar::SetFlagByName("gpu_pass_trace_frames", "300");
+        REXLOG_INFO("PASS-TRACE trigger: set={} value={}", ok,
+                    rex::cvar::Query<int32_t>("gpu_pass_trace_frames"));
+      });
 
-    rex::ui::RegisterBind(
-        "bind_dante_record", "F5", "renderer=dante: record the next 3600 presented frames", [] {
-          bool start = rex::cvar::Query<int32_t>("dante_record_frames") == 0;
-          rex::cvar::SetFlagByName("dante_record_frames", start ? "3600" : "0");
-          REXLOG_INFO("dante_record_frames: {}", start ? "recording 3600 frames" : "stopped");
-        });
+      rex::ui::RegisterBind("bind_d3d_trace", "F8", "Trace D3D API calls for 3 frames", [] {
+        bool ok = rex::cvar::SetFlagByName("d3d_trace_frames", "3");
+        REXLOG_INFO("D3D-TRACE trigger: set={}", ok);
+      });
+
+      rex::ui::RegisterBind(
+          "bind_host_rendering", "F10", "Toggle Xenos host rendering (sync keeps running)", [] {
+            bool enable = !rex::cvar::Query<bool>("gpu_host_rendering");
+            bool ok = rex::cvar::SetFlagByName("gpu_host_rendering", enable ? "true" : "false");
+            REXLOG_INFO("gpu_host_rendering={} (set={})", enable, ok);
+          });
+
+      rex::ui::RegisterBind("bind_dante_debug_view", "F11",
+                            "renderer=dante: cycle the presented render target", [] {
+                              int32_t view = (rex::cvar::Query<int32_t>("dante_debug_view") + 1) % 9;
+                              rex::cvar::SetFlagByName("dante_debug_view", std::to_string(view));
+                              REXLOG_INFO("dante_debug_view={}", view);
+                            });
+
+      rex::ui::RegisterBind("bind_rdoc_capture", "Insert",
+                            "Under RenderDoc: capture the next guest frames",
+                            [] { rex::cvar::SetFlagByName("rdoc_capture_frame", "true"); });
+
+      rex::ui::RegisterBind("bind_dante_replay", "Home",
+                            "renderer=dante: save the instant replay (last 3 seconds)",
+                            [] { rex::cvar::SetFlagByName("dante_replay_dump", "true"); });
+
+      rex::ui::RegisterBind(
+          "bind_dante_record", "F5", "renderer=dante: record the next 3600 presented frames", [] {
+            bool start = rex::cvar::Query<int32_t>("dante_record_frames") == 0;
+            rex::cvar::SetFlagByName("dante_record_frames", start ? "3600" : "0");
+            REXLOG_INFO("dante_record_frames: {}", start ? "recording 3600 frames" : "stopped");
+          });
 
 #ifdef DANTESINFERNO_DEV_CHEATS
-    // Development cheats (src/damage_hooks.cpp).
-    auto toggle_cheat = [](const char* cvar, const char* label) {
-      bool enabled = !rex::cvar::Query<bool>(cvar);
-      rex::cvar::SetFlagByName(cvar, enabled ? "true" : "false");
-      REXLOG_INFO("CHEAT {} {}", label, enabled ? "on" : "off");
-    };
-    rex::ui::RegisterBind("bind_cheat_god", "PageUp", "Cheat: toggle no damage or hits on the player",
-                          [toggle_cheat] { toggle_cheat("dante_cheat_god", "god mode"); });
-    rex::ui::RegisterBind("bind_cheat_one_hit", "PageDown", "Cheat: toggle one-hit kills",
-                          [toggle_cheat] { toggle_cheat("dante_cheat_one_hit", "one-hit kills"); });
+      // Development cheats (src/damage_hooks.cpp).
+      auto toggle_cheat = [](const char* cvar, const char* label) {
+        bool enabled = !rex::cvar::Query<bool>(cvar);
+        rex::cvar::SetFlagByName(cvar, enabled ? "true" : "false");
+        REXLOG_INFO("CHEAT {} {}", label, enabled ? "on" : "off");
+      };
+      rex::ui::RegisterBind("bind_cheat_god", "PageUp", "Cheat: toggle no damage or hits on the player",
+                            [toggle_cheat] { toggle_cheat("dante_cheat_god", "god mode"); });
+      rex::ui::RegisterBind("bind_cheat_one_hit", "PageDown", "Cheat: toggle one-hit kills",
+                            [toggle_cheat] { toggle_cheat("dante_cheat_one_hit", "one-hit kills"); });
 #endif
 
-    rex::ui::RegisterBind("bind_verify_gpu_state", "F9", "Verify the GPU state of 3 frames", [] {
-      bool ok = rex::cvar::SetFlagByName("verify_gpu_state_frames", "3");
-      REXLOG_INFO("NATIVE-OBS trigger: set={}", ok);
-    });
+      rex::ui::RegisterBind("bind_verify_gpu_state", "F9", "Verify the GPU state of 3 frames", [] {
+        bool ok = rex::cvar::SetFlagByName("verify_gpu_state_frames", "3");
+        REXLOG_INFO("NATIVE-OBS trigger: set={}", ok);
+      });
 
-    rex::ui::RegisterBind("bind_fast_forward", "F2", "Toggle 50x fast-forward", [this] {
-      bool fast = REXCVAR_GET(time_scalar) > 1.0;
-      double target = fast ? 1.0 : 50.0;
-      rex::cvar::SetFlagByName("time_scalar", std::to_string(target));
-      rex::chrono::Clock::set_guest_time_scalar(target);
-      if (!fast) saved_vsync_ = rex::cvar::Query<bool>("vsync");
-      rex::cvar::SetFlagByName("vsync", fast ? (saved_vsync_ ? "true" : "false") : "false");
-    });
+      rex::ui::RegisterBind("bind_fast_forward", "F2", "Toggle 50x fast-forward", [this] {
+        bool fast = REXCVAR_GET(time_scalar) > 1.0;
+        double target = fast ? 1.0 : 50.0;
+        rex::cvar::SetFlagByName("time_scalar", std::to_string(target));
+        rex::chrono::Clock::set_guest_time_scalar(target);
+        if (!fast) saved_vsync_ = rex::cvar::Query<bool>("vsync");
+        rex::cvar::SetFlagByName("vsync", fast ? (saved_vsync_ ? "true" : "false") : "false");
+      });
+    }
 
     AutoInstallDlc();
   }
@@ -546,6 +597,12 @@ class DantesInfernoApp : public rex::ReXApp {
       "bind_verify_gpu_state", "bind_fast_forward",
   };
 
+  static void ShowFatalError(const std::string& message) {
+    REXLOG_CRITICAL("{}", message);
+    if (auto logger = rex::GetLogger()) logger->flush();
+    rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, message);
+  }
+
   // Achievement icons are textures of the drawer that draws ImGui.
   rex::ui::ImmediateDrawer* IconDrawer() const {
     return overlay_drawer_ ? overlay_drawer_.get() : immediate_drawer();
@@ -595,6 +652,7 @@ class DantesInfernoApp : public rex::ReXApp {
   std::unique_ptr<overlay::ShaderProgress> shader_progress_;
   std::unique_ptr<renderer::OverlayDrawer> overlay_drawer_;
   overlay::AchievementToast* achievement_toast_ = nullptr;
+  rex::RuntimeConfig* runtime_config_ = nullptr;
   std::atomic<bool> overlay_frame_pending_{false};
   std::atomic<bool> shutting_down_{false};
   bool saved_vsync_ = true;

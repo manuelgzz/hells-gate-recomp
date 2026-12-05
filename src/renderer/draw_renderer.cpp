@@ -19,6 +19,7 @@
 #include "Graphics/GraphicsEngine/interface/TextureView.h"
 #include "Graphics/GraphicsTools/interface/MapHelper.hpp"
 
+#include <rex/cvar.h>
 #include <rex/graphics/pipeline/shader/spirv.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/graphics/pipeline/texture/info.h>
@@ -33,14 +34,20 @@
 #include <xxhash.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <map>
 #include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+
+REXCVAR_DEFINE_BOOL(dante_ui_16_9, true, "Graphics",
+                    "renderer=dante: draw menus and the HUD in a centred 16:9 area on wider "
+                    "screens instead of stretching them");
 
 namespace renderer {
 namespace {
@@ -243,7 +250,7 @@ struct DrawRenderer::Impl {
   PipelineStorage* storage = nullptr;
   dl::IPipelineStateCache* pso_cache = nullptr;
 
-  uint32_t draws = 0, skipped_other = 0, pipeline_failures = 0;
+  uint32_t draws = 0, skipped_other = 0, pipeline_failures = 0, draw_failures = 0;
   uint32_t skipped_targets = 0, skipped_viewport = 0, skipped_scissor = 0, skipped_pipeline = 0;
   uint64_t uploaded_bytes = 0;
 
@@ -571,6 +578,23 @@ void DrawRenderer::Precompile(const std::vector<StoredDraw>& draws, const Shader
 bool DrawRenderer::Draw(const rg::RegisterFile& regs, const TranslatedShaders& shaders,
                         const DrawTargets& targets, const uint8_t* base, bool log,
                         uint32_t volatile_fetch) {
+  try {
+    return DrawUnchecked(regs, shaders, targets, base, log, volatile_fetch);
+  } catch (const std::exception& e) {
+    if (++impl_->draw_failures <= 16) {
+      REXLOG_WARN("NATIVE-DRAW draw failed: {} (failure {})", e.what(), impl_->draw_failures);
+    }
+  } catch (...) {
+    if (++impl_->draw_failures <= 16) {
+      REXLOG_WARN("NATIVE-DRAW draw failed: unknown exception (failure {})", impl_->draw_failures);
+    }
+  }
+  return false;
+}
+
+bool DrawRenderer::DrawUnchecked(const rg::RegisterFile& regs, const TranslatedShaders& shaders,
+                                 const DrawTargets& targets, const uint8_t* base, bool log,
+                                 uint32_t volatile_fetch) {
   Impl& m = *impl_;
   if (!m.shared_memory || !shaders.vertex || !shaders.vertex_info) return false;
   if (!targets.width || !targets.height) {
@@ -657,6 +681,10 @@ bool DrawRenderer::Draw(const rg::RegisterFile& regs, const TranslatedShaders& s
     uint32_t v = index_endian == xenos::Endian::k8in16 ? uint16_t((raw << 8) | (raw >> 8)) : raw;
     return reset_enabled && v == (reset & 0xFFFF) ? 0xFFFFu : v;
   };
+  if ((points || fan || quads) &&
+      uint64_t(count) * (points ? 20 : fan ? 12 : 6) > kIndexRingSize) {
+    return false;
+  }
   std::vector<uint32_t> indices;
   uint32_t index_count = 0;
   uint32_t point_index_load_address = 0;
@@ -977,9 +1005,8 @@ bool DrawRenderer::Draw(const rg::RegisterFile& regs, const TranslatedShaders& s
     // fetch constant's dimension, so the other one is unused.
     bool unused_binding =
         (t.dimension == '3') != (fetch_constant.dimension == xenos::DataDimension::k3D);
-    if (!view && !unused_binding &&
-        m.missing_textures.insert((uint64_t(fetch[1]) << 32) | fetch[2]).second &&
-        m.missing_textures.size() <= 64) {
+    if (!view && !unused_binding && m.missing_textures.size() < 64 &&
+        m.missing_textures.insert((uint64_t(fetch[1]) << 32) | fetch[2]).second) {
       REXLOG_INFO(
           "NATIVE-TEX no texture for fetch {} ({}): {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}",
           t.fetch_constant, t.dimension, fetch[0], fetch[1], fetch[2], fetch[3], fetch[4],
@@ -996,7 +1023,8 @@ bool DrawRenderer::Draw(const rg::RegisterFile& regs, const TranslatedShaders& s
   }
   for (const SamplerVariable& s : pipeline->samplers) {
     const uint32_t* fetch = fetch_base + (s.fetch_constant & 31) * 6;
-    s.variable->Set(m.textures->GetSampler(fetch, s.mag, s.min, s.mip, s.aniso));
+    dl::ISampler* sampler = m.textures->GetSampler(fetch, s.mag, s.min, s.mip, s.aniso);
+    s.variable->Set(sampler ? sampler : m.dummy_sampler.RawPtr());
   }
   {
     dl::MapHelper<Translator::SystemConstants> map(m.context, m.system_constants, dl::MAP_WRITE,
@@ -1015,7 +1043,19 @@ bool DrawRenderer::Draw(const rg::RegisterFile& regs, const TranslatedShaders& s
   vp.Height = float(viewport.xy_extent[1]);
   vp.MinDepth = viewport.z_min;
   vp.MaxDepth = viewport.z_max;
-  if (video_planes >= 3 && video_luma && scale_x != scale_y) {
+  static constexpr std::array<uint64_t, 3> kUiVertexShaders = {
+      0xC40DC095B70946ACull, 0x2ED7EB623067A9D5ull, 0x3BF4A4C9E3389AA3ull};
+  const uint64_t vertex_ucode_hash = shaders.vertex_info->ucode_data_hash();
+  const bool ui_squeeze =
+      scale_x > scale_y && REXCVAR_GET(dante_ui_16_9) &&
+      std::find(kUiVertexShaders.begin(), kUiVertexShaders.end(), vertex_ucode_hash) !=
+          kUiVertexShaders.end();
+  const float ui_center = 0.5f * float(host_x(targets.width));
+  const float ui_factor = scale_y / scale_x;
+  if (ui_squeeze) {
+    vp.TopLeftX = ui_center + (vp.TopLeftX - ui_center) * ui_factor;
+    vp.Width *= ui_factor;
+  } else if (video_planes >= 3 && video_luma && scale_x != scale_y) {
     // Squeeze around the render target's centre back to the 16:9 shape:
     // pillarbox on wider aspects, letterbox on narrower ones.
     if (scale_x > scale_y) {
@@ -1037,6 +1077,10 @@ bool DrawRenderer::Draw(const rg::RegisterFile& regs, const TranslatedShaders& s
   dl::Rect rect{int32_t(host_x(scissor.offset[0])), int32_t(host_y(scissor.offset[1])),
                 int32_t(std::min(host_x(scissor.offset[0] + scissor.extent[0]), host_width)),
                 int32_t(std::min(host_y(scissor.offset[1] + scissor.extent[1]), host_height))};
+  if (ui_squeeze) {
+    rect.left = int32_t(std::floor(ui_center + (float(rect.left) - ui_center) * ui_factor));
+    rect.right = int32_t(std::ceil(ui_center + (float(rect.right) - ui_center) * ui_factor));
+  }
   if (rect.right <= rect.left || rect.bottom <= rect.top) {
     ++m.skipped_scissor;
     return false;
@@ -1077,6 +1121,10 @@ bool DrawRenderer::Draw(const rg::RegisterFile& regs, const TranslatedShaders& s
         shaders.pixel_info ? shaders.pixel_info->ucode_data_hash() : 0, vertex_log, texture_log);
   }
   return true;
+}
+
+DrawRenderer::Counts DrawRenderer::GetCounts() const {
+  return {impl_->pipelines.size(), impl_->uploaded.size(), impl_->missing_textures.size()};
 }
 
 void DrawRenderer::LogStats() {
